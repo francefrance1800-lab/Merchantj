@@ -606,39 +606,45 @@ async def publish_message(message, sender_id=None):
     except Exception as e:
         logging.warning("REPLY DETECTION FAILED: %s", e)
 
-    for target_chat_id in targets:
+    # النشر في عدة قنوات في نفس الوقت (5 على الأكثر) باش يكون أسرع
+    limit = asyncio.Semaphore(5)
 
-        try:
-            reply_to = None
+    async def publish_to(target_chat_id):
+        async with limit:
 
-            if reply_source_id:
-                reply_to = await find_reply_target(
-                    reply_source_id,
-                    target_chat_id
-                )
+            try:
+                reply_to = None
 
-            sent = await send_to_target(
-                target_chat_id,
-                message,
-                reply_to
-            )
+                if reply_source_id:
+                    reply_to = await find_reply_target(
+                        reply_source_id,
+                        target_chat_id
+                    )
 
-            if sent:
-                await save_mapping(
-                    source_msg_id,
+                sent = await send_to_target(
                     target_chat_id,
-                    sent.id
+                    message,
+                    reply_to
                 )
 
-                logging.info(
-                    "PUBLISHED %s -> %s -> %s",
-                    source_msg_id,
-                    target_chat_id,
-                    sent.id
-                )
+                if sent:
+                    await save_mapping(
+                        source_msg_id,
+                        target_chat_id,
+                        sent.id
+                    )
 
-        except Exception as e:
-            logging.error("PUBLISH ERROR -> %s: %s", target_chat_id, e)
+                    logging.info(
+                        "PUBLISHED %s -> %s -> %s",
+                        source_msg_id,
+                        target_chat_id,
+                        sent.id
+                    )
+
+            except Exception as e:
+                logging.error("PUBLISH ERROR -> %s: %s", target_chat_id, e)
+
+    await asyncio.gather(*(publish_to(target) for target in targets))
 
 
 # ============================================================
@@ -666,6 +672,16 @@ AD_TEMPLATES = {
         "➡️  {amount} 💸\n\n"
         "➡️ {price}\n\n"
         "➡️ @Tarike113\n\n"
+        "⬅️ ممنوع تفعيل الحذف الذاتي للمحادثة 🚫\n"
+        "⬅️ احذف من جيهتك فقط اذا اردت\n"
+        "⬅️التحرير بعد ما يحرر البائع"
+    ),
+    "amindesetif": (
+        "➡️ 🔴\n"
+        "➡️ {amount}\n"
+        "➡️ {price}\n"
+        "➡️ @amindesetif\n"
+        "➡️ MYFIN ✅\n"
         "⬅️ ممنوع تفعيل الحذف الذاتي للمحادثة 🚫\n"
         "⬅️ احذف من جيهتك فقط اذا اردت\n"
         "⬅️التحرير بعد ما يحرر البائع"
