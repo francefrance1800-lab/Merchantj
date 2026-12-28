@@ -687,13 +687,41 @@ DEFAULT_AD_TEMPLATE = (
 )
 
 
+# بلدان SEPA: يكتب رمز البلد مع المبلغ، مثلا "100 0.940 PL"
+SEPA_CODES = (
+    "AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT "
+    "RO SK SI ES SE IS LI NO CH GB GI MC SM AD VA AL ME MD MK RS"
+).split()
+
+IBAN_CODE_RE = re.compile(
+    r"(?<=\s)(?:" + "|".join(SEPA_CODES) + r")(?=\s|$)",
+    re.IGNORECASE
+)
+
+
+def split_iban(text):
+    codes = [code.upper() for code in IBAN_CODE_RE.findall(text)]
+    return IBAN_CODE_RE.sub("", text).rstrip(), codes
+
+
+def iban_line(codes):
+    names = []
+
+    for code in codes:
+        flag = "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
+        names.append(f"{flag} {code}")
+
+    return "➡️ IBAN " + " / ".join(names)
+
+
 async def apply_quick_ad(event):
     message = event.message
 
     if message.media:
         return
 
-    match = QUICK_AD_RE.match(message.message or "")
+    text, codes = split_iban(message.message or "")
+    match = QUICK_AD_RE.match(text)
 
     if not match:
         return
@@ -742,6 +770,15 @@ async def apply_quick_ad(event):
                 message.text,
                 count=1
             )
+    # سطر IBAN يجي مباشرة تحت السعر
+    if codes:
+        message.text = re.sub(
+            rf"(?m)^(➡️\s*{re.escape(price)})[ \t]*$",
+            lambda m: f"{m.group(1)}\n\n{iban_line(codes)}",
+            message.text,
+            count=1
+        )
+
     message.entities = None
     message.message = message.text
 
@@ -765,7 +802,7 @@ def is_amount_only(message):
     if message.media or message.is_reply:
         return False
 
-    return bool(AMOUNT_ONLY_RE.match(message.message or ""))
+    return bool(AMOUNT_ONLY_RE.match(split_iban(message.message or "")[0]))
 
 
 TRANSFER_TYPES = ["B2B", "P2B", "P2P"]
@@ -880,14 +917,14 @@ async def price_button_pressed(query):
         await answer(f"جاري النشر بـ {price}")
 
         # الترتيب: الكمية، السعر، الخيار، ومن بعد M / C
-        text = message.message.strip()
+        text, codes = split_iban(message.message.strip())
         split = AMOUNT_ONLY_RE.match(text).group(3) or ""
 
         if split:
             text = text[:-len(split)].rstrip()
 
         message.message = " ".join(
-            part for part in (text, price, flag, split) if part
+            part for part in (text, price, flag, split, *codes) if part
         )
 
         async def get_sender():
@@ -1360,3 +1397,4 @@ if __name__ == "__main__":
 
     except Exception:
         logging.exception("Fatal error")
+ 
