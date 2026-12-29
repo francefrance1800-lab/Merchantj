@@ -4,6 +4,7 @@ import logging
 import asyncio
 import threading
 import json
+import html
 from decimal import Decimal, ROUND_DOWN
 import urllib.error
 import urllib.request
@@ -257,32 +258,72 @@ def _run_db(operation):
 
 def init_db():
     def _op(conn):
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS published_messages (
-                    source_msg_id BIGINT NOT NULL,
-                    target_chat_id BIGINT NOT NULL,
-                    target_msg_id BIGINT NOT NULL,
-                    PRIMARY KEY (source_msg_id, target_chat_id)
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS published_messages (
+                        source_msg_id BIGINT NOT NULL,
+                        target_chat_id BIGINT NOT NULL,
+                        target_msg_id BIGINT NOT NULL,
+                        PRIMARY KEY (source_msg_id, target_chat_id)
+                    )
+                    """
                 )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS calc_totals (
-                    source_msg_id BIGINT PRIMARY KEY,
-                    user_id BIGINT NOT NULL,
-                    amount NUMERIC NOT NULL
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS calc_items (
+                        source_msg_id BIGINT NOT NULL,
+                        part_idx INT NOT NULL,
+                        user_id BIGINT NOT NULL,
+                        expression TEXT NOT NULL DEFAULT '',
+                        amount NUMERIC NOT NULL,
+                        cancelled BOOLEAN NOT NULL DEFAULT FALSE,
+                        PRIMARY KEY (source_msg_id, part_idx)
+                    )
+                    """
                 )
-                """
-            )
-            cur.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_calc_totals_user_id
-                ON calc_totals (user_id)
-                """
-            )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_calc_items_user_id
+                    ON calc_items (user_id)
+                    """
+                )
+                # ترقية تلقائية لبيانات الجدول القديم calc_totals إن وجد (بلا ضياع المجموع)
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM information_schema.tables
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'calc_totals'
+                    )
+                    """
+                )
+                if cur.fetchone()[0]:
+                    cur.execute(
+                        """
+                        INSERT INTO calc_items
+                        (source_msg_id, part_idx, user_id, expression, amount, cancelled)
+                        SELECT source_msg_id, 0, user_id, '', amount, FALSE
+                        FROM calc_totals
+                        ON CONFLICT (source_msg_id, part_idx) DO NOTHING
+                        """
+                    )
+                    cur.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM information_schema.tables
+                            WHERE table_schema = current_schema()
+                              AND table_name = 'calc_totals_backup'
+                        )
+                        """
+                    )
+                    if cur.fetchone()[0]:
+                        cur.execute("DROP TABLE calc_totals")
+                    else:
+                        cur.execute("ALTER TABLE calc_totals RENAME TO calc_totals_backup")
 
     _run_db(_op)
 
@@ -299,7 +340,11 @@ async def calc_query(sql, params):
 
 async def get_total(user_id):
     row = await calc_query(
-        "SELECT COALESCE(SUM(amount), 0) FROM calc_totals WHERE user_id = %s",
+        """
+        SELECT COALESCE(SUM(amount), 0)
+        FROM calc_items
+        WHERE user_id = %s AND NOT cancelled
+        """,
         (int(user_id),)
     )
     return f"{row[0]:.2f}"
@@ -307,29 +352,130 @@ async def get_total(user_id):
 
 async def clear_total(user_id):
     await calc_query(
-        "DELETE FROM calc_totals WHERE user_id = %s",
+        "DELETE FROM calc_items WHERE user_id = %s",
         (int(user_id),)
     )
 
 
-async def save_calc(source_msg_id, user_id, amount):
-    # يحافظ على user_id الأصلي إذا عدّل أدمن آخر الإعلان
-    await calc_query(
-        """
-        INSERT INTO calc_totals (source_msg_id, user_id, amount)
-        VALUES (%s, %s, %s)
-        ON CONFLICT (source_msg_id)
-        DO UPDATE SET amount = EXCLUDED.amount
-        """,
-        (int(source_msg_id), int(user_id), amount)
-    )
+async def save_calc_items(source_msg_id, user_id, results):
+    """حفظ كل دفعة من الإعلان كصف مستقل ويرجع المجموع الحالي للمستخدم."""
+    source_msg_id = int(source_msg_id)
+    user_id = int(user_id)
+
+    def _op(conn):
+        with conn.transaction():
+            with conn.cursor() as cur:
+                # يحافظ على user_id الأصلي إذا كان موجوداً
+                cur.execute(
+                    """
+                    SELECT user_id
+                    FROM calc_items
+                    WHERE source_msg_id = %s
+                    ORDER BY part_idx
+                    LIMIT 1
+                    """,
+                    (source_msg_id,)
+                )
+                row = cur.fetchone()
+                owner_id = int(row[0]) if row else user_id
+
+                cur.execute(
+                    """
+                    DELETE FROM calc_items
+                    WHERE source_msg_id = %s AND part_idx >= %s
+                    """,
+                    (source_msg_id, len(results))
+                )
+
+                for part_idx, (expression, number) in enumerate(results):
+                    amount = Decimal(number)
+                    cur.execute(
+                        """
+                        INSERT INTO calc_items
+                        (source_msg_id, part_idx, user_id, expression, amount, cancelled)
+                        VALUES (%s, %s, %s, %s, %s, FALSE)
+                        ON CONFLICT (source_msg_id, part_idx)
+                        DO UPDATE SET
+                            expression = EXCLUDED.expression,
+                            amount = EXCLUDED.amount,
+                            cancelled = CASE
+                                WHEN calc_items.amount IS DISTINCT FROM EXCLUDED.amount
+                                  OR calc_items.expression IS DISTINCT FROM EXCLUDED.expression
+                                THEN FALSE
+                                ELSE calc_items.cancelled
+                            END
+                        """,
+                        (source_msg_id, part_idx, owner_id, expression, amount)
+                    )
+
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(amount), 0)
+                    FROM calc_items
+                    WHERE user_id = %s AND NOT cancelled
+                    """,
+                    (owner_id,)
+                )
+                return f"{cur.fetchone()[0]:.2f}"
+
+    async with db_lock:
+        if source_msg_id in deleting_now:
+            return None
+        return await asyncio.to_thread(_run_db, _op)
+
+
+async def set_calc_cancelled(source_msg_id, part_idx, user_id, cancelled):
+    """إلغاء أو إعادة تفعيل دفعة محددة وإرجاع بياناتها والمجموع الحقيقي."""
+    source_msg_id = int(source_msg_id)
+    part_idx = int(part_idx)
+    user_id = int(user_id)
+    cancelled = bool(cancelled)
+
+    def _op(conn):
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE calc_items
+                    SET cancelled = %s
+                    WHERE source_msg_id = %s
+                      AND part_idx = %s
+                      AND user_id = %s
+                    RETURNING expression, amount, cancelled
+                    """,
+                    (cancelled, source_msg_id, part_idx, user_id)
+                )
+                item = cur.fetchone()
+
+                total_parts = 0
+                if item is not None:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM calc_items WHERE source_msg_id = %s",
+                        (source_msg_id,)
+                    )
+                    total_parts = int(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(amount), 0)
+                    FROM calc_items
+                    WHERE user_id = %s AND NOT cancelled
+                    """,
+                    (user_id,)
+                )
+                current_total = f"{cur.fetchone()[0]:.2f}"
+
+                return item, total_parts, current_total
+
+    async with db_lock:
+        return await asyncio.to_thread(_run_db, _op)
 
 
 async def forget_calc(source_msg_id):
-    # الإعلان تحذف أو ما بقاش فيه أرقام = ما يتحسبش في المجموع
+    # الإعلان تحذف أو ما بقاش فيه أرقام = يتنحاو كامل دفعاته من المجموع
     try:
         await calc_query(
-            "DELETE FROM calc_totals WHERE source_msg_id = %s",
+            "DELETE FROM calc_items WHERE source_msg_id = %s",
             (int(source_msg_id),)
         )
     except Exception:
@@ -337,23 +483,70 @@ async def forget_calc(source_msg_id):
 
 
 async def update_calc(source_msg_id, user_id, text):
-    # تعديل الإعلان يبدل المبلغ، وإذا نحّى الأرقام ينحيه من المجموع
+    # تعديل الإعلان يبدل الدفعات (مع الحفاظ على حالة الإلغاء إذا ما تبدلش المبلغ/الصيغة)
     results = calc_result(text)
 
     if not results:
         await forget_calc(source_msg_id)
         return
 
-    total_amount = sum((Decimal(n) for _, n in results), Decimal("0"))
+    source_msg_id = int(source_msg_id)
+
+    def _op(conn):
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT user_id
+                    FROM calc_items
+                    WHERE source_msg_id = %s
+                    ORDER BY part_idx
+                    LIMIT 1
+                    """,
+                    (source_msg_id,)
+                )
+                row = cur.fetchone()
+                owner_id = int(row[0]) if row else (
+                    int(user_id) if user_id and user_id > 0 else None
+                )
+
+                if owner_id is None:
+                    return
+
+                cur.execute(
+                    """
+                    DELETE FROM calc_items
+                    WHERE source_msg_id = %s AND part_idx >= %s
+                    """,
+                    (source_msg_id, len(results))
+                )
+
+                for part_idx, (expression, number) in enumerate(results):
+                    amount = Decimal(number)
+                    cur.execute(
+                        """
+                        INSERT INTO calc_items
+                        (source_msg_id, part_idx, user_id, expression, amount, cancelled)
+                        VALUES (%s, %s, %s, %s, %s, FALSE)
+                        ON CONFLICT (source_msg_id, part_idx)
+                        DO UPDATE SET
+                            expression = EXCLUDED.expression,
+                            amount = EXCLUDED.amount,
+                            cancelled = CASE
+                                WHEN calc_items.amount IS DISTINCT FROM EXCLUDED.amount
+                                  OR calc_items.expression IS DISTINCT FROM EXCLUDED.expression
+                                THEN FALSE
+                                ELSE calc_items.cancelled
+                            END
+                        """,
+                        (source_msg_id, part_idx, owner_id, expression, amount)
+                    )
 
     try:
-        if user_id and user_id > 0:
-            await save_calc(source_msg_id, user_id, total_amount)
-        else:
-            await calc_query(
-                "UPDATE calc_totals SET amount = %s WHERE source_msg_id = %s",
-                (total_amount, int(source_msg_id))
-            )
+        async with db_lock:
+            if source_msg_id in deleting_now:
+                return
+            await asyncio.to_thread(_run_db, _op)
     except Exception:
         logging.exception("CALC UPDATE ERROR")
 
@@ -736,7 +929,24 @@ async def publish_message(message, sender_id=None):
         )
         return
 
-    start_calc(source_msg_id, sender_id, raw_text)
+    calc_items = calc_result(raw_text)
+
+    if calc_items and sender_id and sender_id > 0:
+        try:
+            saved_total = await save_calc_items(
+                source_msg_id,
+                sender_id,
+                calc_items
+            )
+            if saved_total is not None:
+                start_calc_messages(
+                    source_msg_id,
+                    sender_id,
+                    calc_items,
+                    saved_total
+                )
+        except Exception:
+            logging.exception("CALC SAVE ERROR")
 
     targets = get_targets_for_user(sender_id)
 
@@ -1245,6 +1455,9 @@ async def handle_callback(query):
         elif data.startswith("calc:"):
             await total_button_pressed(query)
 
+        elif data.startswith("cx:"):
+            await cancel_calc_button_pressed(query)
+
     except Exception:
         logging.exception("CALLBACK ERROR")
 
@@ -1357,45 +1570,180 @@ def total_text(total):
     return f"📊 Total sending: <code>{total}</code>"
 
 
-async def send_calc(source_msg_id, user_id, results):
-    batch_total = sum((Decimal(n) for _, n in results), Decimal("0"))
-    batch_str = f"{batch_total:.2f}"
-
-    text = "\n".join(
-        f"{expression} = <code>{number}</code>"
-        for expression, number in results
+def calc_item_view(
+    source_msg_id,
+    part_idx,
+    total_parts,
+    user_id,
+    expression,
+    amount,
+    current_total,
+    cancelled=False
+):
+    amount_str = f"{Decimal(amount):.2f}"
+    formula = f"{expression} = {amount_str}" if expression else amount_str
+    safe_formula = html.escape(formula)
+    part_label = (
+        f"دفعة {part_idx + 1}/{total_parts}"
+        if total_parts > 1 else ""
     )
-    buttons = [[copy_button(number)] for _, number in results]
 
-    if len(results) > 1:
-        text += f"\n➕ المجموع: <code>{batch_str}</code>"
-        buttons.append([copy_button(batch_str, f"📋 نسخ المجموع {batch_str}")])
+    if cancelled:
+        header = (
+            f"🚫 ملغاة — {part_label} (تم خصم {amount_str})"
+            if part_label
+            else f"🚫 ملغاة (تم خصم {amount_str})"
+        )
+        text = (
+            f"{header}\n"
+            f"<s>{safe_formula}</s>\n\n"
+            + total_text(current_total)
+        )
+        buttons = [[
+            {
+                "text": "↩️ تراجع (إعادة الحساب)",
+                "callback_data": f"cx:on:{user_id}:{source_msg_id}:{part_idx}"
+            }
+        ]]
+    else:
+        header = f"🔹 {part_label}\n" if part_label else ""
+        text = (
+            f"{header}"
+            f"<code>{safe_formula}</code>\n\n"
+            + total_text(current_total)
+        )
+        row_copy = [copy_button(amount_str)]
+        if expression:
+            row_copy.append(copy_button(formula, "📋 نسخ الصيغة"))
+        buttons = [
+            row_copy,
+            [{
+                "text": "❌ إلغاء من المجموع",
+                "callback_data": f"cx:off:{user_id}:{source_msg_id}:{part_idx}"
+            }]
+        ]
 
-    try:
-        await save_calc(source_msg_id, user_id, batch_total)
-        text += "\n\n" + total_text(await get_total(user_id))
-        buttons += total_buttons(user_id)
-
-    except Exception:
-        logging.exception("CALC SAVE ERROR")
-
-    try:
-        await send_private(user_id, text, buttons)
-
-    except Exception as e:
-        logging.warning("CALC SEND FAILED -> %s: %s", user_id, e)
+    buttons += total_buttons(user_id)
+    return text, buttons
 
 
-def start_calc(source_msg_id, user_id, text):
-    result = calc_result(text)
+async def send_calc_messages(source_msg_id, user_id, results, current_total):
+    total_parts = len(results)
 
-    # الأدمن المجهول (باسم القروب) ما نقدروش نبعثولو
-    if not result or not user_id or user_id < 0:
+    for part_idx, (expression, number) in enumerate(results):
+        if int(source_msg_id) in deleting_now:
+            return
+
+        text, buttons = calc_item_view(
+            source_msg_id=source_msg_id,
+            part_idx=part_idx,
+            total_parts=total_parts,
+            user_id=user_id,
+            expression=expression,
+            amount=number,
+            current_total=current_total,
+            cancelled=False
+        )
+
+        try:
+            await send_private(user_id, text, buttons)
+        except Exception as e:
+            logging.warning(
+                "CALC SEND FAILED -> %s (part %s/%s): %s",
+                user_id, part_idx + 1, total_parts, e
+            )
+
+        if total_parts > 3 and part_idx < total_parts - 1:
+            await asyncio.sleep(0.15)
+
+
+def start_calc_messages(source_msg_id, user_id, results, current_total):
+    if not results or not user_id or user_id < 0:
         return
 
-    task = asyncio.create_task(send_calc(source_msg_id, user_id, result))
+    task = asyncio.create_task(
+        send_calc_messages(source_msg_id, user_id, results, current_total)
+    )
     calc_tasks.add(task)
     task.add_done_callback(calc_tasks.discard)
+
+
+async def cancel_calc_button_pressed(query):
+    _, action, owner_id, source_msg_id, part_idx = query["data"].split(":")
+    owner_id = int(owner_id)
+    source_msg_id = int(source_msg_id)
+    part_idx = int(part_idx)
+    user_id = query["from"]["id"]
+
+    if user_id != owner_id:
+        await bot_api(
+            "answerCallbackQuery",
+            callback_query_id=query["id"],
+            text="هذي ماشي الأزرار تاعك",
+            show_alert=True
+        )
+        return
+
+    cancelled = (action == "off")
+    item, total_parts, current_total = await set_calc_cancelled(
+        source_msg_id,
+        part_idx,
+        user_id,
+        cancelled
+    )
+
+    ephemeral_id = (query.get("message") or {}).get("ephemeral_message_id")
+
+    if item is None:
+        await bot_api(
+            "answerCallbackQuery",
+            callback_query_id=query["id"],
+            text="هذه العملية تم مسحها أو حذفها مسبقاً",
+            show_alert=True
+        )
+        if ephemeral_id:
+            await edit_private(
+                user_id,
+                ephemeral_id,
+                "⚠️ هذه العملية تم مسحها أو حذفها مسبقاً\n\n"
+                + total_text(current_total),
+                buttons=total_buttons(user_id),
+                parse_mode="HTML"
+            )
+        return
+
+    expression, amount, is_cancelled = item
+    amount_str = f"{Decimal(amount):.2f}"
+    toast = (
+        f"تم خصم {amount_str} من المجموع"
+        if is_cancelled
+        else f"تمت إعادة {amount_str} إلى المجموع"
+    )
+
+    await bot_api(
+        "answerCallbackQuery",
+        callback_query_id=query["id"],
+        text=toast
+    )
+
+    if ephemeral_id:
+        text, buttons = calc_item_view(
+            source_msg_id=source_msg_id,
+            part_idx=part_idx,
+            total_parts=total_parts,
+            user_id=user_id,
+            expression=expression,
+            amount=amount,
+            current_total=current_total,
+            cancelled=is_cancelled
+        )
+        await edit_private(
+            user_id,
+            ephemeral_id,
+            text,
+            buttons=buttons,
+            parse_mode="HTML"
+        )
 
 
 async def total_button_pressed(query):
@@ -1721,6 +2069,7 @@ async def command_help(event):
         "📌 الأوامر:\n"
         "/total — عرض مجموع التحويلات تاعك (خاص بك)\n"
         "/clear — تصفير مجموع التحويلات تاعك\n"
+        "🧮 كل تحويل (حتى مع +) تجيه رسالة خاصة فيها نسخ مباشر للصيغة وزر ❌ إلغاء / ↩️ تراجع\n"
         "/del (رد أو /del 123456) — حذف الإعلان من جميع القنوات والمجموع\n"
         "/status — حالة البوت وقاعدة البيانات والأزرار\n"
         "/id — عرض Chat ID و User ID\n"
@@ -1793,3 +2142,4 @@ if __name__ == "__main__":
 
     finally:
         _close_db_conn()
+ 
