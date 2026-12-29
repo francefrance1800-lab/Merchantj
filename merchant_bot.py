@@ -1054,11 +1054,19 @@ def calc_result(text):
 
 
 async def send_calc(user_id, result):
+    expression, number = result.rsplit(" = ", 1)
+
     try:
         await bot_api(
             "sendMessage",
             chat_id=SOURCE_CHAT_ID,
-            text=result,
+            # الضغط على النتيجة ولا على الزر ينسخها
+            text=f"{expression} = <code>{number}</code>",
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[{
+                "text": f"📋 نسخ {number}",
+                "copy_text": {"text": number}
+            }]]},
             ephemeral_message_parameters={"receiver_user_id": user_id}
         )
 
