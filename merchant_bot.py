@@ -4,6 +4,7 @@ import logging
 import asyncio
 import threading
 import json
+from decimal import Decimal, ROUND_DOWN
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -589,6 +590,8 @@ async def publish_message(message, sender_id=None):
     # NORMAL TARGETS
     # ========================================================
 
+    start_calc(sender_id, message.text)
+
     targets = get_targets_for_user(sender_id)
 
     if not targets:
@@ -797,7 +800,12 @@ async def apply_quick_ad(event):
     if codes:
         message.text = re.sub(
             rf"(?m)^(➡️\s*{re.escape(price)})[ \t]*$",
-            lambda m: f"{m.group(1)}\n\n{iban_line(codes)}",
+            # نفس الفراغ تاع القالب: القالب الصغير بلا أسطر فارغة
+            lambda m: (
+                m.group(1)
+                + ("\n\n" if "\n\n" in m.string else "\n")
+                + iban_line(codes)
+            ),
             message.text,
             count=1
         )
@@ -1001,6 +1009,73 @@ async def price_buttons_listener():
                 )
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
+
+
+# ============================================================
+# CALCULATOR: الكمية / السعر، يشوفها غير صاحب المنشور
+# ============================================================
+
+# سطر فيه عدد: "➡️ 100" ولا "🔴 100+100 m9asem" ولا "➡️  10k 💸"
+AD_NUMBER_RE = re.compile(
+    r"(?m)^[ \t]*(?:➡️|🔴)[ \t]*"
+    r"(\d+(?:[.,]\d+)?[Kk]?(?:[ \t]*\+[ \t]*\d+(?:[.,]\d+)?[Kk]?)*)"
+    r"(?:[ \t]*(?:m9asem|1 pay only|💸))*[ \t]*$"
+)
+
+calc_tasks = set()
+
+
+def calc_result(text):
+    numbers = AD_NUMBER_RE.findall(text or "")
+
+    if len(numbers) < 2:
+        return None
+
+    amount_text, price_text = numbers[0], numbers[1]
+
+    try:
+        amount = sum(
+            Decimal(part.strip().rstrip("Kk").replace(",", "."))
+            * (1000 if part.strip()[-1] in "Kk" else 1)
+            for part in amount_text.split("+")
+        )
+        price = Decimal(price_text.replace(",", "."))
+
+    except ArithmeticError:
+        return None
+
+    # سعر معقول برك، باش ما نحسبوش أرقام ماشي سعر
+    if not Decimal("0.5") <= price <= Decimal("2"):
+        return None
+
+    result = (amount / price).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+
+    return f"🧮 {amount_text} / {price_text} = {result}"
+
+
+async def send_calc(user_id, result):
+    try:
+        await bot_api(
+            "sendMessage",
+            chat_id=SOURCE_CHAT_ID,
+            text=result,
+            ephemeral_message_parameters={"receiver_user_id": user_id}
+        )
+
+    except Exception as e:
+        logging.warning("CALC SEND FAILED -> %s: %s", user_id, e)
+
+
+def start_calc(user_id, text):
+    result = calc_result(text)
+
+    # الأدمن المجهول (باسم القروب) ما نقدروش نبعثولو
+    if not result or not user_id or user_id < 0:
+        return
+
+    task = asyncio.create_task(send_calc(user_id, result))
+    calc_tasks.add(task)
+    task.add_done_callback(calc_tasks.discard)
 
 
 def is_control_command(message):
