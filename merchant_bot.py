@@ -891,3 +891,625 @@ async def bot_api(method, **params):
 async def price_button_pressed(query):
     query_id = query["id"]
     user = query["from"]
+    shown = query.get("message") or {}
+
+    async def answer(text=None, alert=False):
+        params = {"callback_query_id": query_id, "show_alert": alert}
+        if text:
+            params["text"] = text
+        await bot_api("answerCallbackQuery", **params)
+
+    private = {
+        "chat_id": SOURCE_CHAT_ID,
+        "receiver_user_id": user["id"],
+        "ephemeral_message_id": shown.get("ephemeral_message_id")
+    }
+
+    async def remove_buttons():
+        await bot_api("deleteEphemeralMessage", **private)
+
+    _, msg_id, owner_id, price, flag = query["data"].split(":")
+    msg_id = int(msg_id)
+
+    if user["id"] != int(owner_id):
+        await answer("هذي ماشي الأزرار تاعك", True)
+        return
+
+    # ضغط على نوع التحويل ولا "رجوع": نبدلو الأزرار برك
+    if not price:
+        await answer()
+        await bot_api(
+            "editEphemeralMessageText",
+            text=f"اختر السعر ({flag}):" if flag else "اختر السعر:",
+            reply_markup=price_buttons(msg_id, owner_id, flag or None),
+            **private
+        )
+        return
+
+    if msg_id in publishing_now:
+        await answer()
+        return
+
+    publishing_now.add(msg_id)
+
+    try:
+        message = await bot_client.get_messages(SOURCE_CHAT_ID, ids=msg_id)
+
+        if not message or not is_amount_only(message):
+            await answer("الرسالة تنحذفت ولا تبدلت", True)
+            await remove_buttons()
+            return
+
+        if await get_mappings(msg_id):
+            await answer("تنشرت من قبل")
+            await remove_buttons()
+            return
+
+        await answer(f"جاري النشر بـ {price}")
+
+        # الترتيب: الكمية، السعر، الخيار، ومن بعد M / C
+        text, codes = split_iban(message.message.strip())
+        split = AMOUNT_ONLY_RE.match(text).group(3) or ""
+
+        if split:
+            text = text[:-len(split)].rstrip()
+
+        message.message = " ".join(
+            part for part in (text, price, flag, split, *codes) if part
+        )
+
+        async def get_sender():
+            return SimpleNamespace(username=user.get("username"))
+
+        await apply_quick_ad(SimpleNamespace(
+            message=message,
+            sender_id=user["id"],
+            get_sender=get_sender
+        ))
+        await publish_message(message, sender_id=user["id"])
+        await remove_buttons()
+
+    finally:
+        publishing_now.discard(msg_id)
+
+
+async def handle_callback(query):
+    try:
+        if query.get("data", "").startswith("ad:"):
+            await price_button_pressed(query)
+
+    except Exception:
+        logging.exception("PRICE BUTTON ERROR")
+
+
+async def price_buttons_listener():
+    offset = 0
+    tasks = set()
+
+    while True:
+        try:
+            updates = await bot_api(
+                "getUpdates",
+                offset=offset,
+                timeout=25,
+                allowed_updates=["callback_query"]
+            )
+
+        except Exception as e:
+            logging.warning("PRICE BUTTONS LISTENER: %s", e)
+            await asyncio.sleep(5)
+            continue
+
+        for update in updates:
+            offset = update["update_id"] + 1
+
+            if "callback_query" in update:
+                task = asyncio.create_task(
+                    handle_callback(update["callback_query"])
+                )
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+
+
+# ============================================================
+# CALCULATOR: الكمية / السعر، يشوفها غير صاحب المنشور
+# ============================================================
+
+# سطر فيه عدد: "➡️ 100" ولا "🔴 100+100 m9asem" ولا "➡️  10k 💸"
+AD_NUMBER_RE = re.compile(
+    r"(?m)^[ \t]*(?:➡️|🔴)[ \t]*"
+    r"(\d+(?:[.,]\d+)?[Kk]?(?:[ \t]*\+[ \t]*\d+(?:[.,]\d+)?[Kk]?)*)"
+    r"(?:[ \t]*(?:m9asem|1 pay only|💸))*[ \t]*$"
+)
+
+calc_tasks = set()
+
+
+def calc_result(text):
+    numbers = AD_NUMBER_RE.findall(text or "")
+
+    if len(numbers) < 2:
+        return None
+
+    amount_text, price_text = numbers[0], numbers[1]
+
+    try:
+        price = Decimal(price_text.replace(",", "."))
+
+        # سعر معقول برك، باش ما نحسبوش أرقام ماشي سعر
+        if not Decimal("0.5") <= price <= Decimal("2"):
+            return None
+
+        # "100+100" كل مبلغ يتحسب وحدو
+        lines = []
+
+        for part in amount_text.split("+"):
+            part = part.strip()
+            amount = Decimal(part.rstrip("Kk").replace(",", "."))
+
+            if part[-1] in "Kk":
+                amount *= 1000
+
+            # دايما نزيدو 0.01: 108.372882 تولي 108.38 و 100.00 تولي 100.01
+            result = (amount / price).quantize(
+                Decimal("0.01"), rounding=ROUND_DOWN
+            ) + Decimal("0.01")
+            lines.append((f"🧮 {part} / {price_text}", str(result)))
+
+    except ArithmeticError:
+        return None
+
+    return lines
+
+
+async def send_calc(user_id, results):
+    try:
+        await bot_api(
+            "sendMessage",
+            chat_id=SOURCE_CHAT_ID,
+            # الضغط على النتيجة ولا على الزر ينسخها
+            text="\n".join(
+                f"{expression} = <code>{number}</code>"
+                for expression, number in results
+            ),
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [
+                [{"text": f"📋 نسخ {number}", "copy_text": {"text": number}}]
+                for _, number in results
+            ]},
+            ephemeral_message_parameters={"receiver_user_id": user_id}
+        )
+
+    except Exception as e:
+        logging.warning("CALC SEND FAILED -> %s: %s", user_id, e)
+
+
+def start_calc(user_id, text):
+    result = calc_result(text)
+
+    # الأدمن المجهول (باسم القروب) ما نقدروش نبعثولو
+    if not result or not user_id or user_id < 0:
+        return
+
+    task = asyncio.create_task(send_calc(user_id, result))
+    calc_tasks.add(task)
+    task.add_done_callback(calc_tasks.discard)
+
+
+def is_control_command(message):
+
+    if not message or not message.text:
+        return False
+
+    try:
+        first_word = message.text.strip().split()[0].lower()
+    except Exception:
+        return False
+
+    return first_word.startswith(
+        ("/del", "/status", "/id", "/help")
+    )
+
+
+# ============================================================
+# NEW MESSAGE
+# ============================================================
+
+@bot_client.on(events.NewMessage(chats=SOURCE_CHAT_ID))
+async def source_new_message(event):
+
+    try:
+        message = event.message
+
+        if not message:
+            return
+
+        if is_control_command(message):
+            return
+
+        if is_amount_only(message):
+            # الأزرار تبان في القروب لصاحب الكمية برك
+            await bot_api(
+                "sendMessage",
+                chat_id=SOURCE_CHAT_ID,
+                text=f"الكمية: {message.message.strip()}\nاختر السعر:",
+                reply_markup=price_buttons(message.id, event.sender_id),
+                ephemeral_message_parameters={
+                    "receiver_user_id": event.sender_id
+                }
+            )
+            return
+
+        await apply_quick_ad(event)
+
+        await publish_message(message, sender_id=event.sender_id)
+
+    except Exception:
+        logging.exception("SOURCE NEW MESSAGE ERROR")
+
+
+# ============================================================
+# EDIT
+# ============================================================
+
+@bot_client.on(events.MessageEdited(chats=SOURCE_CHAT_ID))
+async def source_message_edited(event):
+
+    try:
+        message = event.message
+
+        if not message:
+            return
+
+        if is_control_command(message):
+            return
+
+        # الرسائل التي تبدأ بـ "." لا توجد لها نسخ في Targets
+        if message.text and message.text.strip().startswith("."):
+            return
+
+        # تعديل رسالة فيها الكمية برك ما يبدلش الإعلان المنشور
+        if is_amount_only(message):
+            return
+
+        await apply_quick_ad(event)
+
+        mappings = await get_mappings(message.id)
+
+        # رسالة لم تُنشر من قبل (لأنها بدون @) وأضفت @ في التعديل
+        # فيتم نشرها الآن
+        if not mappings:
+
+            if await should_publish(message):
+                await publish_message(
+                    message,
+                    sender_id=event.sender_id
+                )
+
+            return
+
+        for target_chat_id, target_msg_id in mappings:
+
+            try:
+                edited = False
+
+                try:
+                    await user_client.edit_message(
+                        entity=target_chat_id,
+                        message=target_msg_id,
+                        text=message.text
+                    )
+                    edited = True
+                except Exception:
+                    pass
+
+                if not edited:
+                    await bot_client.edit_message(
+                        entity=target_chat_id,
+                        message=target_msg_id,
+                        text=message.text
+                    )
+
+            except Exception as e:
+                logging.error(
+                    "EDIT FAILED -> %s/%s: %s",
+                    target_chat_id,
+                    target_msg_id,
+                    e
+                )
+
+    except Exception:
+        logging.exception("SOURCE EDIT ERROR")
+
+
+# ============================================================
+# DELETE SOURCE
+# ============================================================
+
+@user_client.on(events.MessageDeleted(chats=SOURCE_CHAT_ID))
+@bot_client.on(events.MessageDeleted(chats=SOURCE_CHAT_ID))
+async def source_message_deleted(event):
+
+    try:
+        for source_msg_id in event.deleted_ids:
+
+            mappings = await get_mappings(source_msg_id)
+
+            for target_chat_id, target_msg_id in mappings:
+
+                try:
+                    deleted = False
+
+                    try:
+                        await user_client.delete_messages(
+                            entity=target_chat_id,
+                            message_ids=[target_msg_id]
+                        )
+                        deleted = True
+                    except Exception:
+                        pass
+
+                    if not deleted:
+                        await bot_client.delete_messages(
+                            entity=target_chat_id,
+                            message_ids=[target_msg_id]
+                        )
+
+                except Exception as e:
+                    logging.error(
+                        "DELETE FAILED -> %s/%s: %s",
+                        target_chat_id,
+                        target_msg_id,
+                        e
+                    )
+
+            await delete_all_mappings(source_msg_id)
+
+    except Exception:
+        logging.exception("SOURCE DELETE ERROR")
+
+
+# ============================================================
+# /id
+# ============================================================
+
+@bot_client.on(events.NewMessage(pattern=r"^/id(?:@\w+)?$"))
+async def command_id(event):
+
+    if event.chat_id != SOURCE_CHAT_ID:
+        return
+
+    if event.sender_id not in ADMIN_IDS:
+        return
+
+    await event.reply(
+        f"Chat ID: `{event.chat_id}`\n"
+        f"User ID: `{event.sender_id}`"
+    )
+
+
+# ============================================================
+# /status
+# ============================================================
+
+@bot_client.on(events.NewMessage(pattern=r"^/status(?:@\w+)?$"))
+async def command_status(event):
+
+    if event.chat_id != SOURCE_CHAT_ID:
+        return
+
+    if event.sender_id not in ADMIN_IDS:
+        return
+
+    sender_id = event.sender_id
+
+    targets = get_targets_for_user(sender_id)
+    blocked = USER_BLOCKED_TARGETS.get(sender_id, set())
+    personal = PERSONAL_CHANNELS.get(sender_id)
+
+    text = (
+        "LEX AUTO PUBLISHER PRO\n\n"
+        f"User: {sender_id}\n"
+        "Admin: True\n"
+        f"Allowed targets: {len(targets)}\n"
+        f"Blocked targets: {len(blocked)}\n"
+        f"Send As account connected: "
+        f"{user_client.is_connected()}\n"
+    )
+
+    if personal:
+        text += f"Personal channel: {personal}\n"
+
+    await event.reply(text)
+
+
+# ============================================================
+# /del
+# ============================================================
+
+@bot_client.on(events.NewMessage(pattern=r"^/del(?:@\w+)?(?:\s+(\d+))?$"))
+async def command_delete(event):
+    
+    if event.chat_id != SOURCE_CHAT_ID:
+        return
+
+    if event.sender_id not in ADMIN_IDS:
+        return
+
+    source_msg_id = None
+
+    try:
+        message_id_text = event.pattern_match.group(1)
+    except Exception:
+        message_id_text = None
+
+    if message_id_text:
+        try:
+            source_msg_id = int(message_id_text)
+        except Exception:
+            source_msg_id = None
+
+    if source_msg_id is None:
+        try:
+            if event.is_reply:
+                replied = await event.get_reply_message()
+
+                if replied:
+                    source_msg_id = replied.id
+
+        except Exception as e:
+            logging.error("REPLY DELETE DETECTION ERROR: %s", e)
+
+    if source_msg_id is None:
+        try:
+            await bot_client.delete_messages(
+                entity=SOURCE_CHAT_ID,
+                message_ids=[event.id]
+            )
+        except Exception:
+            pass
+
+        return
+
+    mappings = await get_mappings(source_msg_id)
+
+    for target_chat_id, target_msg_id in mappings:
+
+        try:
+            deleted = False
+
+            try:
+                await user_client.delete_messages(
+                    entity=target_chat_id,
+                    message_ids=[target_msg_id]
+                )
+                deleted = True
+            except Exception:
+                pass
+
+            if not deleted:
+                await bot_client.delete_messages(
+                    entity=target_chat_id,
+                    message_ids=[target_msg_id]
+                )
+
+            logging.info(
+                "DELETED TARGET -> %s/%s",
+                target_chat_id,
+                target_msg_id
+            )
+
+        except Exception as e:
+            logging.error(
+                "TARGET DELETE ERROR -> %s/%s: %s",
+                target_chat_id,
+                target_msg_id,
+                e
+            )
+
+    await delete_all_mappings(source_msg_id)
+
+    try:
+        await bot_client.delete_messages(
+            entity=SOURCE_CHAT_ID,
+            message_ids=[source_msg_id]
+        )
+    except Exception as e:
+        logging.error("SOURCE DELETE ERROR: %s", e)
+
+    try:
+        await bot_client.delete_messages(
+            entity=SOURCE_CHAT_ID,
+            message_ids=[event.id]
+        )
+    except Exception:
+        pass
+
+
+# ============================================================
+# /help
+# ============================================================
+
+@bot_client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$"))
+async def command_help(event):
+
+    if event.chat_id != SOURCE_CHAT_ID:
+        return
+
+    if event.sender_id not in ADMIN_IDS:
+        return
+
+    await event.reply(
+        "LEX AUTO PUBLISHER PRO\n\n"
+        "/id\n"
+        "/status\n"
+        "/del\n"
+        "/del@Merchantdz_bot\n"
+        "/del 123456\n"
+        "/help\n\n"
+        "Reply to a post and send /del "
+        "to delete it everywhere.\n\n"
+        ". message\n"
+        "Messages starting with '.' "
+        "stay only in the main group.\n\n"
+        "Only messages containing '@' are published."
+    )
+
+
+# ============================================================
+# STARTUP
+# ============================================================
+
+async def startup():
+
+    logging.info("======================================")
+    logging.info("LEX AUTO PUBLISHER PRO - BOT 2")
+    logging.info("VERSION: USERNAME FILTER ACTIVE")
+    logging.info("Source: %s", SOURCE_CHAT_ID)
+    logging.info("Targets: %s", TARGET_CHAT_IDS)
+    logging.info("Admins: %s", sorted(ADMIN_IDS))
+    logging.info("Personal channels: %s", PERSONAL_CHANNELS)
+    logging.info("Blocked targets: %s", USER_BLOCKED_TARGETS)
+    logging.info("Database: PostgreSQL (Supabase) configured: %s", bool(DATABASE_URL))
+    logging.info("USER_SESSION configured: %s", bool(USER_SESSION))
+    logging.info("======================================")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+async def main():
+
+    await asyncio.to_thread(init_db)
+    logging.info("PostgreSQL database initialized")
+
+    await bot_client.start(bot_token=BOT_TOKEN)
+
+    await user_client.connect()
+
+    if not await user_client.is_user_authorized():
+        raise RuntimeError("USER_SESSION is invalid or expired.")
+
+    await startup()
+
+    logging.info("BOT + USER SESSION RUNNING")
+
+    await asyncio.gather(
+        bot_client.run_until_disconnected(),
+        user_client.run_until_disconnected(),
+        price_buttons_listener()
+    )
+
+
+if __name__ == "__main__":
+
+    try:
+        start_health_server()
+        asyncio.run(main())
+
+    except KeyboardInterrupt:
+        logging.info("Stopped.")
+
+    except Exception:
+        logging.exception("Fatal error")
