@@ -1034,39 +1034,49 @@ def calc_result(text):
     amount_text, price_text = numbers[0], numbers[1]
 
     try:
-        amount = sum(
-            Decimal(part.strip().rstrip("Kk").replace(",", "."))
-            * (1000 if part.strip()[-1] in "Kk" else 1)
-            for part in amount_text.split("+")
-        )
         price = Decimal(price_text.replace(",", "."))
+
+        # سعر معقول برك، باش ما نحسبوش أرقام ماشي سعر
+        if not Decimal("0.5") <= price <= Decimal("2"):
+            return None
+
+        # "100+100" كل مبلغ يتحسب وحدو
+        lines = []
+
+        for part in amount_text.split("+"):
+            part = part.strip()
+            amount = Decimal(part.rstrip("Kk").replace(",", "."))
+
+            if part[-1] in "Kk":
+                amount *= 1000
+
+            # دايما نزيدو 0.01: 108.372882 تولي 108.38 و 100.00 تولي 100.01
+            result = (amount / price).quantize(
+                Decimal("0.01"), rounding=ROUND_DOWN
+            ) + Decimal("0.01")
+            lines.append((f"🧮 {part} / {price_text}", str(result)))
 
     except ArithmeticError:
         return None
 
-    # سعر معقول برك، باش ما نحسبوش أرقام ماشي سعر
-    if not Decimal("0.5") <= price <= Decimal("2"):
-        return None
-
-    result = (amount / price).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-
-    return f"🧮 {amount_text} / {price_text} = {result}"
+    return lines
 
 
-async def send_calc(user_id, result):
-    expression, number = result.rsplit(" = ", 1)
-
+async def send_calc(user_id, results):
     try:
         await bot_api(
             "sendMessage",
             chat_id=SOURCE_CHAT_ID,
             # الضغط على النتيجة ولا على الزر ينسخها
-            text=f"{expression} = <code>{number}</code>",
+            text="\n".join(
+                f"{expression} = <code>{number}</code>"
+                for expression, number in results
+            ),
             parse_mode="HTML",
-            reply_markup={"inline_keyboard": [[{
-                "text": f"📋 نسخ {number}",
-                "copy_text": {"text": number}
-            }]]},
+            reply_markup={"inline_keyboard": [
+                [{"text": f"📋 نسخ {number}", "copy_text": {"text": number}}]
+                for _, number in results
+            ]},
             ephemeral_message_parameters={"receiver_user_id": user_id}
         )
 
@@ -1503,3 +1513,4 @@ if __name__ == "__main__":
 
     except Exception:
         logging.exception("Fatal error")
+ 
