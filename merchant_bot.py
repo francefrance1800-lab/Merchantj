@@ -1797,7 +1797,7 @@ async def total_button_pressed(query):
 # CONTROL COMMANDS
 # ============================================================
 
-CONTROL_COMMANDS = {"/del", "/status", "/id", "/help", "/total", "/clear"}
+CONTROL_COMMANDS = {"/del", "/status", "/id", "/help", "/total", "/clear", "/emoji"}
 
 
 def is_control_command(message):
@@ -1836,6 +1836,36 @@ async def command_total(event):
 
     except Exception:
         logging.exception("TOTAL COMMAND ERROR")
+
+
+# رد على رسالة فيها رموز بريميوم واكتب /emoji
+@bot_client.on(events.NewMessage(
+    chats=SOURCE_CHAT_ID, pattern=r"(?i)^/emoji(?:@\w+)?$"
+))
+async def command_emoji(event):
+
+    if event.sender_id not in ADMIN_IDS:
+        return
+
+    try:
+        replied = await event.get_reply_message()
+        found = []
+
+        for entity in (replied.entities or []) if replied else []:
+            emoji_id = getattr(entity, "document_id", None)
+
+            if emoji_id:
+                found.append(str(emoji_id))
+
+        text = (
+            "\n".join(f"{i}) <code>{e}</code>" for i, e in enumerate(found, 1))
+            if found else
+            "رد بـ /emoji على رسالة فيها رموز بريميوم"
+        )
+        await send_private(event.sender_id, text)
+
+    except Exception:
+        logging.exception("EMOJI COMMAND ERROR")
 
 
 # ============================================================
@@ -2142,4 +2172,5 @@ if __name__ == "__main__":
 
     finally:
         _close_db_conn()
+ 
  
