@@ -16,6 +16,7 @@ import psycopg
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.tl.types import MessageEntityCustomEmoji
 from telethon.errors import FloodWaitError, MessageNotModifiedError
 
 load_dotenv()
@@ -1046,6 +1047,32 @@ def parse_quick_ad(text):
 
 
 # قالب خاص لكل ناشر (المعرف بحروف صغيرة). {amount} الكمية و {price} السعر
+# رموز بريميوم تاع القالب العادي: {الرمز العادي: ID تاع الرمز البريميوم}
+PREMIUM_EMOJI = {
+    "🔴": 5411225014148014586,
+    "➡️": 5416117059207572332,
+    "💶": 5233326571099534068,
+    "✅": 5318906075099968565,
+}
+
+
+def premium_entities(text, emoji_ids):
+    # مواقع الرموز في تيليجرام تتحسب بـ UTF-16
+    def units(value):
+        return len(value.encode("utf-16-le")) // 2
+
+    pattern = "|".join(map(re.escape, emoji_ids))
+
+    return [
+        MessageEntityCustomEmoji(
+            offset=units(text[:match.start()]),
+            length=units(match.group()),
+            document_id=emoji_ids[match.group()]
+        )
+        for match in re.finditer(pattern, text)
+    ]
+
+
 AD_TEMPLATES = {
     "madjid_m7": (
         "➡️ 🔴\n\n"
@@ -1106,10 +1133,12 @@ AD_TEMPLATES = {
 }
 
 DEFAULT_AD_TEMPLATE = (
-    "🔴 {amount}\n\n"
+    "🔴\n\n"
+    "➡️ {amount}💶\n\n"
     "➡️ {price}\n\n"
-    "➡️ myfin✅️\n\n"
-    "@{username}"
+    "➡️ Myfin ✅\n\n"
+    "➡️ ترسل تخلص |\n\n"
+    "➡️ @{username}"
 )
 
 
@@ -1211,7 +1240,11 @@ async def apply_quick_ad(event):
         )
 
     message.text = formatted
-    message.entities = None
+    # القالب العادي برك فيه رموز بريميوم
+    message.entities = (
+        premium_entities(formatted, PREMIUM_EMOJI)
+        if template == DEFAULT_AD_TEMPLATE else None
+    )
     message.message = formatted
     return True
 
@@ -1499,7 +1532,7 @@ async def price_buttons_listener():
 AD_NUMBER_RE = re.compile(
     r"(?m)^[ \t]*(?:➡️|🔴)[ \t]*"
     r"(\d+(?:[.,]\d+)?[Kk]?(?:[ \t]*\+[ \t]*\d+(?:[.,]\d+)?[Kk]?)*)"
-    r"(?:[ \t]*(?:m9asem|1 pay only|💸))*[ \t]*$"
+    r"(?:[ \t]*(?:m9asem|1 pay only|💸|💶))*[ \t]*$"
 )
 
 calc_tasks = set()
@@ -2172,5 +2205,4 @@ if __name__ == "__main__":
 
     finally:
         _close_db_conn()
- 
  
