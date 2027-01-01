@@ -1047,15 +1047,6 @@ def parse_quick_ad(text):
 
 
 # قالب خاص لكل ناشر (المعرف بحروف صغيرة). {amount} الكمية و {price} السعر
-# رموز بريميوم تاع القالب العادي: {الرمز العادي: ID تاع الرمز البريميوم}
-PREMIUM_EMOJI = {
-    "🔴": 5411225014148014586,
-    "➡️": 5416117059207572332,
-    "💶": 5233326571099534068,
-    "✅": 5318906075099968565,
-}
-
-
 # رموز بريميوم خاصة بقالب معين
 # قائمة = رموز متكررة بـ IDs مختلفة (بالترتيب)
 USER_PREMIUM_EMOJI = {
@@ -1215,12 +1206,10 @@ AD_TEMPLATES = {
 }
 
 DEFAULT_AD_TEMPLATE = (
-    "🔴\n\n"
-    "➡️ {amount}💶\n\n"
+    "🔴 {amount}\n\n"
     "➡️ {price}\n\n"
-    "➡️ Myfin ✅\n\n"
-    "➡️ ترسل تخلص |\n\n"
-    "➡️ @{username}"
+    "➡️ myfin✅️\n\n"
+    "@{username}"
 )
 
 
@@ -1343,9 +1332,6 @@ async def apply_quick_ad(event):
     message.text = formatted
     # القالب العادي برك فيه رموز بريميوم
     emoji_ids = USER_PREMIUM_EMOJI.get(username.lower())
-
-    if not emoji_ids and template == DEFAULT_AD_TEMPLATE:
-        emoji_ids = PREMIUM_EMOJI
 
     message.entities = (
         premium_entities(formatted, emoji_ids) if emoji_ids else None
