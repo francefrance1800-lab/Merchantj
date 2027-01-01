@@ -1362,6 +1362,88 @@ def parse_button_prices(value):
 
 BUTTON_PRICES = parse_button_prices(os.getenv("BUTTON_PRICES", ""))
 
+PRICE_RE = re.compile(r"^\d+\.\d{1,4}$")
+
+
+def read_prices(text):
+    # "0.938-0.944" (من - إلى) ولا "0.938 0.940 0.942"
+    text = text.replace(",", ".").strip()
+    match = re.match(r"^(\d+\.\d{3})\s*-\s*(\d+\.\d{3})$", text)
+
+    if match:
+        low, high = (int(v.replace(".", "")) for v in match.groups())
+        prices = [f"{n / 1000:.3f}" for n in range(low, high + 1)[:13]]
+    else:
+        prices = text.split()
+
+    if not 1 <= len(prices) <= 12:
+        return None
+
+    if not all(PRICE_RE.match(p) and 0.5 <= float(p) <= 2 for p in prices):
+        return None
+
+    return prices
+
+
+async def load_button_prices():
+    # الأسعار اللي تبدلت بـ /prices تبقى حتى بعد الديبلوي
+    try:
+        await calc_query(
+            "CREATE TABLE IF NOT EXISTS bot_settings "
+            "(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            None
+        )
+        row = await calc_query(
+            "SELECT value FROM bot_settings WHERE key = %s",
+            ("button_prices",)
+        )
+
+        if row:
+            BUTTON_PRICES[:] = row[0].split(",")
+
+    except Exception:
+        logging.exception("LOAD PRICES ERROR")
+
+
+async def save_button_prices(prices):
+    await calc_query(
+        "INSERT INTO bot_settings (key, value) VALUES (%s, %s) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        ("button_prices", ",".join(prices))
+    )
+    BUTTON_PRICES[:] = prices
+
+
+@bot_client.on(events.NewMessage(
+    chats=SOURCE_CHAT_ID, pattern=r"(?is)^/prices(?:@\w+)?(?:\s+(.*))?$"
+))
+async def command_prices(event):
+
+    if event.sender_id not in ADMIN_IDS:
+        return
+
+    try:
+        value = (event.pattern_match.group(1) or "").strip()
+        prices = read_prices(value) if value else None
+
+        if prices:
+            await save_button_prices(prices)
+            text = "✅ الأسعار الجديدة:\n" + "  ".join(prices)
+
+        else:
+            text = (
+                "الأسعار الحالية:\n" + "  ".join(BUTTON_PRICES)
+                + "\n\nباش تبدلها (حتى 12 سعر):\n"
+                "<code>/prices 0.938-0.944</code>\n"
+                "<code>/prices 0.938 0.940 0.942</code>"
+            )
+
+        await send_private(event.sender_id, text)
+        await event.delete()
+
+    except Exception:
+        logging.exception("PRICES COMMAND ERROR")
+
 TRANSFER_TYPES = ["B2B", "P2B", "P2P"]
 
 # رسائل راهي تتنشر دوك (ضد الضغط مرتين)
@@ -1921,7 +2003,7 @@ async def total_button_pressed(query):
 # CONTROL COMMANDS
 # ============================================================
 
-CONTROL_COMMANDS = {"/del", "/status", "/id", "/help", "/total", "/clear", "/emoji"}
+CONTROL_COMMANDS = {"/del", "/status", "/id", "/help", "/total", "/clear", "/emoji", "/prices"}
 
 
 def is_control_command(message):
@@ -2265,6 +2347,7 @@ async def startup():
 
 async def main():
     await asyncio.to_thread(init_db)
+    await load_button_prices()
     logging.info("PostgreSQL database initialized")
 
     await bot_client.start(bot_token=BOT_TOKEN)
