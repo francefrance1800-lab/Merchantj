@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
@@ -25,7 +26,8 @@ async def main():
 
     # رسالة مؤقتة باش نعرفو رقم آخر رسالة
     last = (await client.send_message(chat, "🧹", silent=True)).id
-    start = last
+    # تقدر تبدا من رقم معين: python wipe_chat.py 500
+    start = min(last, int(sys.argv[1])) if len(sys.argv) > 1 else last
 
     while start > 0:
         ids = list(range(max(1, start - 99), start + 1))
@@ -36,6 +38,16 @@ async def main():
             print("نستناو", e.seconds, "ثانية")
             await asyncio.sleep(e.seconds + 1)
             continue
+        except Exception:
+            # فيها رسالة خدمة ما تتمسحش: نمسحو وحدة بوحدة ونفوتوها
+            for message_id in ids:
+                try:
+                    await client.delete_messages(chat, [message_id])
+                except FloodWaitError as e:
+                    await asyncio.sleep(e.seconds + 1)
+                    await client.delete_messages(chat, [message_id])
+                except Exception as e:
+                    print("ما تمسحتش", message_id, type(e).__name__)
 
         start -= 100
         print(f"باقي {max(start, 0)}")
