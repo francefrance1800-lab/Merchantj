@@ -1057,7 +1057,42 @@ PREMIUM_EMOJI = {
 
 
 # رموز بريميوم خاصة بقالب معين
+# قائمة = رموز متكررة بـ IDs مختلفة (بالترتيب)
 USER_PREMIUM_EMOJI = {
+    "coinh1": {
+        "🔴": 5411225014148014586,
+        "➡️": 5416117059207572332,
+        "💸": 5233326571099534068,
+        "✅": 5318906075099968565,
+    },
+    "kii_moe": {
+        "🔴": 5411225014148014586,
+        "➡️": 5416117059207572332,
+        "💸": 5233326571099534068,
+        "✅": 5318906075099968565,
+    },
+    "anonymos4004": {
+        "🔴": 5891190603068215457,
+        "➡️": 5260450573768990626,
+        "✅": [
+            5318906075099968565,
+            6291719522013416620,
+            6291719522013416620,
+        ],
+    },
+    "evaan_0001": {
+        "➡️": 6219864508697940177,
+        "💸": 4958869558065627840,
+        "💱": 5402186569006210455,
+        "🔠": [
+            5220127019907430342,
+            5231188789782656188,
+            5199847107753686162,
+            5215249453182629379,
+            5220073444485379408,
+        ],
+        "✔️": 4956721670690702265,
+    },
     "schnaiderbakhti": {
         "🔴": 4926956800005112527,
         "➡️": 5260450573768990626,
@@ -1071,18 +1106,65 @@ def premium_entities(text, emoji_ids):
         return len(value.encode("utf-16-le")) // 2
 
     pattern = "|".join(map(re.escape, emoji_ids))
+    matches = list(re.finditer(pattern, text))
+    entities = []
+    seen = {}
 
-    return [
-        MessageEntityCustomEmoji(
+    # نبداو من اللخر: إذا تنحى سطر Myfin، الرموز اللي تحتو تبقى صحيحة
+    for match in reversed(matches):
+        emoji = match.group()
+        value = emoji_ids[emoji]
+
+        if isinstance(value, list):
+            index = seen.get(emoji, 0)
+            seen[emoji] = index + 1
+
+            if index >= len(value):
+                continue
+
+            value = value[-1 - index]
+
+        entities.append(MessageEntityCustomEmoji(
             offset=units(text[:match.start()]),
             length=units(match.group()),
-            document_id=emoji_ids[match.group()]
-        )
-        for match in re.finditer(pattern, text)
-    ]
+            document_id=value
+        ))
+
+    return entities[::-1]
 
 
 AD_TEMPLATES = {
+    "coinh1": (
+        "🔴\n\n"
+        "  ➡️ {amount}💸\n\n"
+        "  ➡️  {price}\n\n"
+        "  ➡️ Myfin  ✅\n\n"
+        "  ➡️  @coinH1"
+    ),
+    "kii_moe": (
+        "🔴\n\n"
+        "  ➡️ {amount}💸\n\n"
+        "  ➡️  {price}\n\n"
+        "  ➡️ Myfin ✅\n\n"
+        "  ➡️ l ترسل تخلص\n\n"
+        "  ➡️  @Kii_Moe"
+    ),
+    "anonymos4004": (
+        "🔴\n\n"
+        "➡️ {amount}\n\n"
+        "➡️ {price}\n\n"
+        "➡️ myfin ✅\n\n"
+        "✅ترسل تخلص تم تم ✌️ ✅\n\n"
+        "@anonymos4004"
+    ),
+    "evaan_0001": (
+        "🔴\n\n"
+        "➡️{amount}💸\n\n"
+        "➡️{price}💱\n\n"
+        "➡️ Transfer\n\n"
+        "➡️I 🔠🔠🔠🔠🔠✔️\n\n"
+        "@Evaan_0001"
+    ),
     "schnaiderbakhti": (
         "🔴\n\n"
         "➡️ {amount}\n\n"
@@ -1129,22 +1211,6 @@ AD_TEMPLATES = {
         "➡️ {price}\n\n"
         "➡️Myfin ✅️\n\n"
         "➡️@Its_Kazanix"
-    ),
-    "kii_moe": (
-        "🔴\n\n"
-        "➡️ {amount}\n\n"
-        "➡️ {price}\n\n"
-        "➡️ Myfin ✅\n\n"
-        "➡️l ترسل تخلص\n\n"
-        "➡️@Kii_Moe"
-    ),
-    "anonymos4004": (
-        "🔴\n\n"
-        "➡️ {amount}\n\n"
-        "➡️ {price}\n\n"
-        "➡️ myfin ✅\n\n"
-        "✅ ترسل تخلص تم تم ✌️ ✅\n\n"
-        "@anonymos4004"
     ),
 }
 
@@ -1228,8 +1294,8 @@ async def apply_quick_ad(event):
         label = "MYFIN ❌❌" if option == "0" else option.upper()
 
         formatted, found = re.subn(
-            r"(?im)^.*myfin.*$",
-            f"➡️ {label}",
+            r"(?im)^([ \t]*).*myfin.*$",
+            lambda m: f"{m.group(1)}➡️ {label}",
             formatted
         )
 
@@ -1263,10 +1329,11 @@ async def apply_quick_ad(event):
     # سطر IBAN يجي مباشرة تحت السعر
     if codes:
         formatted = re.sub(
-            rf"(?m)^(➡️\s*{re.escape(price)})[ \t]*$",
+            rf"(?m)^([ \t]*➡️\s*{re.escape(price)}💱?)[ \t]*$",
             lambda m: (
                 m.group(1)
                 + ("\n\n" if "\n\n" in m.string else "\n")
+                + re.match(r"[ \t]*", m.group(1)).group()
                 + iban_line(codes)
             ),
             formatted,
@@ -1570,7 +1637,7 @@ async def price_buttons_listener():
 AD_NUMBER_RE = re.compile(
     r"(?m)^[ \t]*(?:➡️|🔴)[ \t]*"
     r"(\d+(?:[.,]\d+)?[Kk]?(?:[ \t]*\+[ \t]*\d+(?:[.,]\d+)?[Kk]?)*)"
-    r"(?:[ \t]*(?:m9asem|1 pay only|💸|💶))*[ \t]*$"
+    r"(?:[ \t]*(?:m9asem|1 pay only|💸|💶|💱))*[ \t]*$"
 )
 
 calc_tasks = set()
@@ -2243,4 +2310,5 @@ if __name__ == "__main__":
 
     finally:
         _close_db_conn()
+ 
  
