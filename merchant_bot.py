@@ -1056,6 +1056,15 @@ PREMIUM_EMOJI = {
 }
 
 
+# رموز بريميوم خاصة بقالب معين
+USER_PREMIUM_EMOJI = {
+    "schnaiderbakhti": {
+        "🔴": 4926956800005112527,
+        "➡️": 5260450573768990626,
+    },
+}
+
+
 def premium_entities(text, emoji_ids):
     # مواقع الرموز في تيليجرام تتحسب بـ UTF-16
     def units(value):
@@ -1074,6 +1083,13 @@ def premium_entities(text, emoji_ids):
 
 
 AD_TEMPLATES = {
+    "schnaiderbakhti": (
+        "🔴\n\n"
+        "➡️ {amount}\n\n"
+        "➡️ {price}\n\n"
+        "➡️  Myfin ✅ / BE\n\n"
+        "@schnaiderbakhti"
+    ),
     "madjid_m7": (
         "➡️ 🔴\n\n"
         "➡️ {amount}\n\n"
@@ -1226,6 +1242,24 @@ async def apply_quick_ad(event):
                 count=1
             )
 
+    # قالب schnaiderbakhti: البلد يتكتب مع Myfin، ماشي في سطر وحدو
+    if username.lower() == "schnaiderbakhti":
+        country = (
+            iban_line(codes).removeprefix("➡️ IBAN ") if codes else "BE"
+        )
+        label = (
+            "Myfin ✅" if not option
+            else "MYFIN ❌❌" if option == "0"
+            else option.upper()
+        )
+        formatted = re.sub(
+            r"(?im)^.*myfin.*$|^➡️ (?:B2B|P2B|P2P)$",
+            f"➡️  {label} / {country}",
+            formatted,
+            count=1
+        )
+        codes = []
+
     # سطر IBAN يجي مباشرة تحت السعر
     if codes:
         formatted = re.sub(
@@ -1241,9 +1275,13 @@ async def apply_quick_ad(event):
 
     message.text = formatted
     # القالب العادي برك فيه رموز بريميوم
+    emoji_ids = USER_PREMIUM_EMOJI.get(username.lower())
+
+    if not emoji_ids and template == DEFAULT_AD_TEMPLATE:
+        emoji_ids = PREMIUM_EMOJI
+
     message.entities = (
-        premium_entities(formatted, PREMIUM_EMOJI)
-        if template == DEFAULT_AD_TEMPLATE else None
+        premium_entities(formatted, emoji_ids) if emoji_ids else None
     )
     message.message = formatted
     return True
