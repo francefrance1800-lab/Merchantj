@@ -29,10 +29,10 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-
 # ============================================================
 # HEALTH SERVER (RENDER)
 # ============================================================
+
 
 class HealthHandler(BaseHTTPRequestHandler):
     def _send_ok(self, send_body: bool = True):
@@ -66,6 +66,7 @@ def start_health_server():
 # ============================================================
 # CONFIG HELPERS
 # ============================================================
+
 
 def required(name):
     value = os.getenv(name, "").strip()
@@ -117,14 +118,12 @@ SOURCE_CHAT_ID = integer("SOURCE_CHAT_ID")
 
 DATABASE_URL = required("DATABASE_URL")
 
-
 # ============================================================
 # ADMINS
 # ============================================================
 
 ADMIN_IDS = int_set(os.getenv("ADMIN_IDS", ""))
 ADMIN_IDS.add(OWNER_ID)
-
 
 # ============================================================
 # TARGET CHAT IDS (يحافظ على ترتيب القنوات بدون تكرار)
@@ -135,10 +134,10 @@ TARGET_CHAT_IDS = int_list(os.getenv("TARGET_CHAT_IDS", ""))
 if not TARGET_CHAT_IDS:
     raise RuntimeError("TARGET_CHAT_IDS is empty")
 
-
 # ============================================================
 # PERSONAL CHANNELS
 # ============================================================
+
 
 def parse_personal_channels(value):
     result = {}
@@ -168,10 +167,10 @@ PERSONAL_CHANNELS = parse_personal_channels(
     os.getenv("PERSONAL_CHANNELS", "")
 )
 
-
 # ============================================================
 # USER BLOCKED TARGETS
 # ============================================================
+
 
 def parse_blocked_targets(value):
     result = {}
@@ -204,7 +203,6 @@ def parse_blocked_targets(value):
 USER_BLOCKED_TARGETS = parse_blocked_targets(
     os.getenv("USER_BLOCKED_TARGETS", "")
 )
-
 
 # ============================================================
 # DATABASE (POSTGRESQL / SUPABASE)
@@ -620,10 +618,10 @@ user_client = TelegramClient(
     API_HASH
 )
 
-
 # ============================================================
 # TARGETS
 # ============================================================
+
 
 def get_targets_for_user(sender_id: Optional[int]):
     targets = list(TARGET_CHAT_IDS)
@@ -644,6 +642,7 @@ def get_targets_for_user(sender_id: Optional[int]):
 # ============================================================
 # SEND / EDIT / DELETE HELPERS
 # ============================================================
+
 
 async def send_with_send_as(target_chat_id, message, reply_to=None):
     try:
@@ -833,6 +832,7 @@ async def delete_source_everywhere(source_msg_id):
 # REPLY MAPPING
 # ============================================================
 
+
 async def find_reply_target(source_reply_msg_id, target_chat_id):
     mappings = await get_mappings(source_reply_msg_id)
 
@@ -905,6 +905,7 @@ async def should_publish(message):
 # ============================================================
 # PUBLISH
 # ============================================================
+
 
 async def publish_message(message, sender_id=None):
     if not message:
@@ -1011,7 +1012,7 @@ QUICK_AD_BASE_RE = re.compile(
     r"^\s*(?:@([A-Za-z0-9_]+)\s+)?"
     r"(\d+(?:[.,]\d+)?[Kk]?(?:\s*\+\s*\d+(?:[.,]\d+)?[Kk]?)*)"
     r"\s+(\d+(?:[.,]\d+)?)"
-    r"(?:\s+(.*))?\s*$"
+    r"(?:\s+(.+))?\s*$"
 )
 
 OPTION_TOKENS = {"0", "b2b", "p2b", "p2p"}
@@ -1049,6 +1050,7 @@ def parse_quick_ad(text):
 # قالب خاص لكل ناشر (المعرف بحروف صغيرة). {amount} الكمية و {price} السعر
 # رموز بريميوم خاصة بقالب معين
 # قائمة = رموز متكررة بـ IDs مختلفة (بالترتيب)
+
 USER_PREMIUM_EMOJI = {
     "coinh1": {
         "🔴": 5411225014148014586,
@@ -1057,6 +1059,12 @@ USER_PREMIUM_EMOJI = {
         "✅": 5318906075099968565,
     },
     "kii_moe": {
+        "🔴": 5411225014148014586,
+        "➡️": 5416117059207572332,
+        "💸": 5233326571099534068,
+        "✅": 5318906075099968565,
+    },
+    "voidxmyno": {
         "🔴": 5411225014148014586,
         "➡️": 5416117059207572332,
         "💸": 5233326571099534068,
@@ -1140,6 +1148,13 @@ AD_TEMPLATES = {
         "  ➡️ l ترسل تخلص\n\n"
         "  ➡️  @Kii_Moe"
     ),
+    "voidxmyno": (
+        "🔴\n\n"
+        "  ➡️ {amount}💸\n\n"
+        "  ➡️  {price}\n\n"
+        "  ➡️ Myfin  ✅\n\n"
+        "  ➡️  @voidxmyno"
+    ),
     "anonymos4004": (
         "🔴\n\n"
         "➡️ {amount}\n\n"
@@ -1211,7 +1226,6 @@ DEFAULT_AD_TEMPLATE = (
     "➡️ myfin✅️\n\n"
     "@{username}"
 )
-
 
 # بلدان SEPA: يكتب رمز البلد مع المبلغ، مثلا "100 0.940 PL"
 SEPA_CODES = (
@@ -1444,6 +1458,7 @@ async def command_prices(event):
     except Exception:
         logging.exception("PRICES COMMAND ERROR")
 
+
 TRANSFER_TYPES = ["B2B", "P2B", "P2P"]
 
 # رسائل راهي تتنشر دوك (ضد الضغط مرتين)
@@ -1482,6 +1497,7 @@ def price_buttons(msg_id, owner_id, kind=None):
 # ------------------------------------------------------------
 # الرسائل الخاصة داخل القروب (Ephemeral) عبر Bot API مباشرة
 # ------------------------------------------------------------
+
 
 def _bot_api_request(method, params):
     request = urllib.request.Request(
@@ -2078,6 +2094,7 @@ async def command_emoji(event):
 # NEW MESSAGE
 # ============================================================
 
+
 @bot_client.on(events.NewMessage(chats=SOURCE_CHAT_ID))
 async def source_new_message(event):
     try:
@@ -2115,6 +2132,7 @@ async def source_new_message(event):
 # ============================================================
 # EDIT
 # ============================================================
+
 
 @bot_client.on(events.MessageEdited(chats=SOURCE_CHAT_ID))
 async def source_message_edited(event):
@@ -2171,6 +2189,7 @@ async def source_message_edited(event):
 # DELETE SOURCE
 # ============================================================
 
+
 @user_client.on(events.MessageDeleted(chats=SOURCE_CHAT_ID))
 @bot_client.on(events.MessageDeleted(chats=SOURCE_CHAT_ID))
 async def source_message_deleted(event):
@@ -2186,6 +2205,7 @@ async def source_message_deleted(event):
 # /id
 # ============================================================
 
+
 @bot_client.on(events.NewMessage(pattern=r"^/id(?:@\w+)?$"))
 async def command_id(event):
     if event.chat_id != SOURCE_CHAT_ID or event.sender_id not in ADMIN_IDS:
@@ -2200,6 +2220,7 @@ async def command_id(event):
 # ============================================================
 # /status
 # ============================================================
+
 
 @bot_client.on(events.NewMessage(pattern=r"^/status(?:@\w+)?$"))
 async def command_status(event):
@@ -2239,6 +2260,7 @@ async def command_status(event):
 # ============================================================
 # /del
 # ============================================================
+
 
 @bot_client.on(events.NewMessage(pattern=r"^/del(?:@\w+)?(?:\s+(\d+))?$"))
 async def command_delete(event):
@@ -2295,6 +2317,7 @@ async def command_delete(event):
 # /help
 # ============================================================
 
+
 @bot_client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$"))
 async def command_help(event):
     if event.chat_id != SOURCE_CHAT_ID or event.sender_id not in ADMIN_IDS:
@@ -2327,6 +2350,7 @@ async def command_help(event):
 # STARTUP
 # ============================================================
 
+
 async def startup():
     logging.info("======================================")
     logging.info("LEX AUTO PUBLISHER PRO - UNIFIED")
@@ -2344,6 +2368,7 @@ async def startup():
 # ============================================================
 # MAIN
 # ============================================================
+
 
 async def main():
     await asyncio.to_thread(init_db)
@@ -2379,5 +2404,3 @@ if __name__ == "__main__":
 
     finally:
         _close_db_conn()
- 
- 
