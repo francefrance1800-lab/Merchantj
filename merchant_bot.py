@@ -645,13 +645,20 @@ def get_targets_for_user(sender_id: Optional[int]):
 
 
 async def send_with_send_as(target_chat_id, message, reply_to=None):
+    kwargs = {
+        "entity": target_chat_id,
+        "reply_to": reply_to,
+        "send_as": target_chat_id,
+    }
+    if message.media:
+        kwargs["message"] = message
+    else:
+        kwargs["message"] = message.message or ""
+        kwargs["formatting_entities"] = message.entities
+        kwargs["parse_mode"] = None
+
     try:
-        sent = await user_client.send_message(
-            entity=target_chat_id,
-            message=message,
-            reply_to=reply_to,
-            send_as=target_chat_id
-        )
+        sent = await user_client.send_message(**kwargs)
         logging.info("SEND AS SUCCESS -> %s", target_chat_id)
         return sent
 
@@ -660,12 +667,7 @@ async def send_with_send_as(target_chat_id, message, reply_to=None):
         await asyncio.sleep(e.seconds)
 
         try:
-            return await user_client.send_message(
-                entity=target_chat_id,
-                message=message,
-                reply_to=reply_to,
-                send_as=target_chat_id
-            )
+            return await user_client.send_message(**kwargs)
         except Exception as retry_error:
             logging.error(
                 "SEND AS RETRY FAILED -> %s: %s",
@@ -680,23 +682,26 @@ async def send_with_send_as(target_chat_id, message, reply_to=None):
 
 
 async def send_with_bot(target_chat_id, message, reply_to=None):
+    kwargs = {
+        "entity": target_chat_id,
+        "reply_to": reply_to,
+    }
+    if message.media:
+        kwargs["message"] = message
+    else:
+        kwargs["message"] = message.message or ""
+        kwargs["formatting_entities"] = message.entities
+        kwargs["parse_mode"] = None
+
     try:
-        return await bot_client.send_message(
-            entity=target_chat_id,
-            message=message,
-            reply_to=reply_to
-        )
+        return await bot_client.send_message(**kwargs)
 
     except FloodWaitError as e:
         logging.warning("BOT FLOOD WAIT: %s seconds", e.seconds)
         await asyncio.sleep(e.seconds)
 
         try:
-            return await bot_client.send_message(
-                entity=target_chat_id,
-                message=message,
-                reply_to=reply_to
-            )
+            return await bot_client.send_message(**kwargs)
         except Exception as retry_error:
             logging.error(
                 "BOT RETRY FAILED -> %s: %s",
@@ -1098,6 +1103,13 @@ USER_PREMIUM_EMOJI = {
     },
 }
 
+DEFAULT_PREMIUM_EMOJI = {
+    "🔴": 5411225014148014586,
+    "➡️": 5416117059207572332,
+    "💸": 5233326571099534068,
+    "✅": 5318906075099968565,
+}
+
 
 def premium_entities(text, emoji_ids):
     # مواقع الرموز في تيليجرام تتحسب بـ UTF-16
@@ -1221,11 +1233,33 @@ AD_TEMPLATES = {
 }
 
 DEFAULT_AD_TEMPLATE = (
-    "🔴 {amount}\n\n"
-    "➡️ {price}\n\n"
-    "➡️ myfin✅️\n\n"
-    "@{username}"
+    "🔴\n\n"
+    "  ➡️ {amount}💸\n\n"
+    "  ➡️  {price}\n\n"
+    "  ➡️ Myfin  ✅\n\n"
+    "  ➡️  @{username}"
 )
+
+
+def resolve_username(sender):
+    """يجيب المعرّف الأساسي أو أي معرّف مفعّل (مثل Fragment) مع تفضيل الموجود في القوالب."""
+    if not sender:
+        return None
+
+    primary = getattr(sender, "username", None)
+    active_extra = [
+        u.username
+        for u in (getattr(sender, "usernames", None) or [])
+        if getattr(u, "active", False) and getattr(u, "username", None)
+    ]
+    candidates = ([primary] if primary else []) + active_extra
+
+    for name in candidates:
+        if name.lower() in AD_TEMPLATES:
+            return name
+
+    return candidates[0] if candidates else None
+
 
 # بلدان SEPA: يكتب رمز البلد مع المبلغ، مثلا "100 0.940 PL"
 SEPA_CODES = (
@@ -1278,13 +1312,15 @@ async def apply_quick_ad(event):
 
     if not username:
         sender = await event.get_sender()
-        username = getattr(sender, "username", None)
+        username = resolve_username(sender)
 
     if not username:
         logging.warning("QUICK AD: sender %s has no username", event.sender_id)
         return False
 
-    template = AD_TEMPLATES.get(username.lower(), DEFAULT_AD_TEMPLATE)
+    username_key = username.lower()
+    is_known_template = username_key in AD_TEMPLATES
+    template = AD_TEMPLATES.get(username_key, DEFAULT_AD_TEMPLATE)
 
     formatted = template.format(
         amount=amount,
@@ -1312,7 +1348,7 @@ async def apply_quick_ad(event):
             )
 
     # قالب schnaiderbakhti: البلد يتكتب مع Myfin، ماشي في سطر وحدو
-    if username.lower() == "schnaiderbakhti":
+    if username_key == "schnaiderbakhti":
         country = (
             iban_line(codes).removeprefix("➡️ IBAN ") if codes else "BE"
         )
@@ -1343,14 +1379,25 @@ async def apply_quick_ad(event):
             count=1
         )
 
-    message.text = formatted
-    # القالب العادي برك فيه رموز بريميوم
-    emoji_ids = USER_PREMIUM_EMOJI.get(username.lower())
+    if is_known_template:
+        emoji_ids = USER_PREMIUM_EMOJI.get(username_key)
+    else:
+        emoji_ids = DEFAULT_PREMIUM_EMOJI
 
-    message.entities = (
-        premium_entities(formatted, emoji_ids) if emoji_ids else None
-    )
+    entities = premium_entities(formatted, emoji_ids) if emoji_ids else None
+
     message.message = formatted
+    message.entities = entities
+    if hasattr(message, "_text"):
+        message._text = None
+
+    logging.info(
+        "QUICK AD APPLIED -> sender_id=%s | username=%r | template=%s | premium_entities=%s",
+        event.sender_id,
+        username,
+        username_key if is_known_template else "DEFAULT(coinh1)",
+        len(entities or [])
+    )
     return True
 
 
@@ -1635,7 +1682,20 @@ async def price_button_pressed(query):
         target_username, _, split = match.groups()
         split = split or ""
 
-        if not target_username and not user.get("username"):
+        button_username = user.get("username")
+        sender_obj = SimpleNamespace(username=button_username, usernames=None)
+
+        if not target_username and (
+            not button_username or button_username.lower() not in AD_TEMPLATES
+        ):
+            try:
+                sender_obj = await bot_client.get_entity(user["id"])
+            except Exception as e:
+                logging.warning("BUTTON SENDER LOOKUP FAILED: %s", e)
+
+        resolved_button_username = resolve_username(sender_obj)
+
+        if not target_username and not resolved_button_username:
             await answer(
                 "لازم يكون عندك @username ولا تكتب @المعرف قبل الكمية",
                 True
@@ -1653,7 +1713,7 @@ async def price_button_pressed(query):
         )
 
         async def get_sender():
-            return SimpleNamespace(username=user.get("username"))
+            return sender_obj
 
         await apply_quick_ad(SimpleNamespace(
             message=message,
@@ -2404,3 +2464,4 @@ if __name__ == "__main__":
 
     finally:
         _close_db_conn()
+ 
