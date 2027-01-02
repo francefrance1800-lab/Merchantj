@@ -1057,6 +1057,19 @@ def parse_quick_ad(text):
 # قائمة = رموز متكررة بـ IDs مختلفة (بالترتيب)
 
 USER_PREMIUM_EMOJI = {
+    "its_kazanix": {
+        "🔴": 4926956800005112527,
+        "➡️": 5260450573768990626,
+        "🔤": [
+            5280946436878381512,
+            5210890482283988215,
+            5210932667452768696,
+            5210925232864384443,
+            5211032856154885824,
+            5213301251722203632,
+        ],
+        "⛔": 5017122105011995219,
+    },
     "coinh1": {
         "🔴": 5411225014148014586,
         "➡️": 5416117059207572332,
@@ -1225,10 +1238,10 @@ AD_TEMPLATES = {
     ),
     "its_kazanix": (
         "🔴\n\n"
-        "➡️ {amount}\n\n"
+        "➡️ {amount} 🔤\n\n"
         "➡️ {price}\n\n"
-        "➡️Myfin ✅️\n\n"
-        "➡️@Its_Kazanix"
+        "➡️🔤🔤🔤🔤🔤 ⛔\n\n"
+        "➡️ @Its_Kazanix"
     ),
 }
 
@@ -1781,7 +1794,7 @@ async def price_buttons_listener():
 AD_NUMBER_RE = re.compile(
     r"(?m)^[ \t]*(?:➡️|🔴)[ \t]*"
     r"(\d+(?:[.,]\d+)?[Kk]?(?:[ \t]*\+[ \t]*\d+(?:[.,]\d+)?[Kk]?)*)"
-    r"(?:[ \t]*(?:m9asem|1 pay only|💸|💶|💱))*[ \t]*$"
+    r"(?:[ \t]*(?:m9asem|1 pay only|💸|💶|💱|🔤))*[ \t]*$"
 )
 
 calc_tasks = set()
@@ -2436,6 +2449,12 @@ async def main():
     logging.info("PostgreSQL database initialized")
 
     await bot_client.start(bot_token=BOT_TOKEN)
+    # وقت الديبلوي النسخة القديمة مازالها شاعلة: نستناو حتى تطفى
+    # باش ما تخدمش نفس الجلسة من بلاصتين (AuthKeyDuplicatedError)
+    delay = int(os.getenv("STARTUP_DELAY", "30"))
+    logging.info("Waiting %s s before connecting user session", delay)
+    await asyncio.sleep(delay)
+
     await user_client.connect()
 
     if not await user_client.is_user_authorized():
@@ -2464,4 +2483,5 @@ if __name__ == "__main__":
 
     finally:
         _close_db_conn()
+ 
  
