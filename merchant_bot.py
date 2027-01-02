@@ -392,7 +392,7 @@ async def save_calc_items(source_msg_id, user_id, results):
                         """
                         INSERT INTO calc_items
                         (source_msg_id, part_idx, user_id, expression, amount, cancelled)
-                        VALUES (%s, %s, %s, %s, %s, FALSE)
+                        VALUES (%s, %s, %s, %s, %s, TRUE)
                         ON CONFLICT (source_msg_id, part_idx)
                         DO UPDATE SET
                             expression = EXCLUDED.expression,
@@ -400,7 +400,7 @@ async def save_calc_items(source_msg_id, user_id, results):
                             cancelled = CASE
                                 WHEN calc_items.amount IS DISTINCT FROM EXCLUDED.amount
                                   OR calc_items.expression IS DISTINCT FROM EXCLUDED.expression
-                                THEN FALSE
+                                THEN TRUE
                                 ELSE calc_items.cancelled
                             END
                         """,
@@ -526,7 +526,7 @@ async def update_calc(source_msg_id, user_id, text):
                         """
                         INSERT INTO calc_items
                         (source_msg_id, part_idx, user_id, expression, amount, cancelled)
-                        VALUES (%s, %s, %s, %s, %s, FALSE)
+                        VALUES (%s, %s, %s, %s, %s, TRUE)
                         ON CONFLICT (source_msg_id, part_idx)
                         DO UPDATE SET
                             expression = EXCLUDED.expression,
@@ -534,7 +534,7 @@ async def update_calc(source_msg_id, user_id, text):
                             cancelled = CASE
                                 WHEN calc_items.amount IS DISTINCT FROM EXCLUDED.amount
                                   OR calc_items.expression IS DISTINCT FROM EXCLUDED.expression
-                                THEN FALSE
+                                THEN TRUE
                                 ELSE calc_items.cancelled
                             END
                         """,
@@ -1883,40 +1883,27 @@ def calc_item_view(
         if total_parts > 1 else ""
     )
 
-    if cancelled:
-        header = (
-            f"🚫 ملغاة — {part_label} (تم خصم {amount_str})"
-            if part_label
-            else f"🚫 ملغاة (تم خصم {amount_str})"
-        )
-        text = (
-            f"{header}\n"
-            f"<s>{safe_formula}</s>\n\n"
-            + total_text(current_total)
-        )
-        buttons = [[
-            {
-                "text": "↩️ تراجع (إعادة الحساب)",
-                "callback_data": f"cx:on:{user_id}:{source_msg_id}:{part_idx}"
-            }
-        ]]
-    else:
-        header = f"🔹 {part_label}\n" if part_label else ""
-        text = (
-            f"{header}"
-            f"<code>{safe_formula}</code>\n\n"
-            + total_text(current_total)
-        )
-        row_copy = [copy_button(amount_str)]
-        if expression:
-            row_copy.append(copy_button(formula, "📋 نسخ الصيغة"))
-        buttons = [
-            row_copy,
-            [{
-                "text": "❌ إلغاء من المجموع",
-                "callback_data": f"cx:off:{user_id}:{source_msg_id}:{part_idx}"
-            }]
+    status = (
+        "⏳ ماهيش في المجموع" if cancelled else "✅ راهي في المجموع"
+    )
+    header = f"🔹 {part_label}\n" if part_label else ""
+    text = (
+        f"{header}"
+        f"<code>{safe_formula}</code>\n"
+        f"{status}\n\n"
+        + total_text(current_total)
+    )
+    row_copy = [copy_button(amount_str)]
+    if expression:
+        row_copy.append(copy_button(formula, "📋 نسخ الصيغة"))
+    data = f"{user_id}:{source_msg_id}:{part_idx}"
+    buttons = [
+        row_copy,
+        [
+            {"text": "❌ انيليها من طوطال", "callback_data": f"cx:off:{data}"},
+            {"text": "✅ زيدها ف مجموع", "callback_data": f"cx:on:{data}"}
         ]
+    ]
 
     buttons += total_buttons(user_id)
     return text, buttons
@@ -1937,7 +1924,7 @@ async def send_calc_messages(source_msg_id, user_id, results, current_total):
             expression=expression,
             amount=number,
             current_total=current_total,
-            cancelled=False
+            cancelled=True
         )
 
         try:
@@ -2010,9 +1997,9 @@ async def cancel_calc_button_pressed(query):
     expression, amount, is_cancelled = item
     amount_str = f"{Decimal(amount):.2f}"
     toast = (
-        f"تم خصم {amount_str} من المجموع"
+        f"{amount_str} ماهيش في المجموع"
         if is_cancelled
-        else f"تمت إعادة {amount_str} إلى المجموع"
+        else f"{amount_str} زادت في المجموع"
     )
 
     await bot_api(
@@ -2164,6 +2151,91 @@ async def command_emoji(event):
 
 
 # ============================================================
+# REPLY بسعر جديد = بوت الحساب يعاود يحسب (الإعلان ما يتبدلش)
+# ============================================================
+
+NEW_PRICE_RE = re.compile(r"^\s*(0[.,]\d{2,4}|1[.,]\d{3})\s*$")
+
+
+async def recalc_by_reply(event):
+    message = event.message
+
+    if not message.is_reply or message.media:
+        return
+
+    match = NEW_PRICE_RE.match(message.message or "")
+
+    if not match:
+        return
+
+    replied = await message.get_reply_message()
+
+    if not replied:
+        return
+
+    owner_id = replied.sender_id
+
+    # غير صاحب المنشور ولا الأدمن يبدل الحساب
+    if not owner_id or owner_id < 0:
+        return
+
+    if event.sender_id != owner_id and event.sender_id not in ADMIN_IDS:
+        return
+
+    mappings = await get_mappings(replied.id)
+
+    if not mappings:
+        return
+
+    chat_id, msg_id = mappings[0]
+    published = await user_client.get_messages(chat_id, ids=msg_id)
+
+    if not published:
+        return
+
+    numbers = list(AD_NUMBER_RE.finditer(published.message or ""))
+
+    if len(numbers) < 2:
+        return
+
+    start, end = numbers[1].span(1)
+    price = match.group(1).replace(",", ".")
+    results = calc_result(
+        published.message[:start] + price + published.message[end:]
+    )
+
+    if not results:
+        return
+
+    for part_idx, (expression, number) in enumerate(results):
+        # "زيدها ف مجموع" تبقى كيما كانت، غير المبلغ يتبدل
+        row = await calc_query(
+            """
+            UPDATE calc_items
+            SET expression = %s, amount = %s
+            WHERE source_msg_id = %s AND part_idx = %s AND user_id = %s
+            RETURNING cancelled
+            """,
+            (expression, Decimal(number), replied.id, part_idx, owner_id)
+        )
+
+        if not row:
+            continue
+
+        text, buttons = calc_item_view(
+            source_msg_id=replied.id,
+            part_idx=part_idx,
+            total_parts=len(results),
+            user_id=owner_id,
+            expression=expression,
+            amount=number,
+            current_total=await get_total(owner_id),
+            cancelled=row[0]
+        )
+        await send_private(owner_id, text, buttons)
+
+
+# ============================================================
 # NEW MESSAGE
 # ============================================================
 
@@ -2178,6 +2250,11 @@ async def source_new_message(event):
 
         if is_control_command(message):
             return
+
+        try:
+            await recalc_by_reply(event)
+        except Exception:
+            logging.exception("RECALC BY REPLY ERROR")
 
         if is_amount_only(message):
             # الأدمن المجهول (باسم القروب) ما نقدرش نبعثلو رسالة Ephemeral
@@ -2401,7 +2478,7 @@ async def command_help(event):
         "📌 الأوامر:\n"
         "/total — عرض مجموع التحويلات تاعك (خاص بك)\n"
         "/clear — تصفير مجموع التحويلات تاعك\n"
-        "🧮 كل تحويل (حتى مع +) تجيه رسالة خاصة فيها نسخ مباشر للصيغة وزر ❌ إلغاء / ↩️ تراجع\n"
+        "🧮 كل تحويل تجيه رسالة خاصة: ما يتحسبش حتى تضغط ✅ زيدها ف مجموع، و ❌ تنيليها من طوطال\n"
         "/del (رد أو /del 123456) — حذف الإعلان من جميع القنوات والمجموع\n"
         "/status — حالة البوت وقاعدة البيانات والأزرار\n"
         "/id — عرض Chat ID و User ID\n"
